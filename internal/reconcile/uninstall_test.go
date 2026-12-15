@@ -31,11 +31,11 @@ import (
 	helmdriver "helm.sh/helm/v4/pkg/storage/driver"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/record"
 
-	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
+	eventv1 "github.com/fluxcd/pkg/apis/event/v1"
 	"github.com/fluxcd/pkg/apis/meta"
 	"github.com/fluxcd/pkg/runtime/conditions"
+	"github.com/fluxcd/pkg/runtime/events"
 
 	"github.com/fluxcd/pkg/chartutil"
 
@@ -150,6 +150,64 @@ func TestUninstall_Reconcile(t *testing.T) {
 				return v2.HelmReleaseStatus{
 					History: v2.Snapshots{
 						release.ObservedToSnapshot(release.ObserveRelease(releases[0])),
+					},
+				}
+			},
+			expectConditions: []metav1.Condition{
+				*conditions.FalseCondition(meta.ReadyCondition, v2.UninstallFailedReason,
+					"context deadline exceeded"),
+				*conditions.FalseCondition(v2.ReleasedCondition, v2.UninstallFailedReason,
+					"context deadline exceeded"),
+			},
+			expectHistory: func(namespace string, releases []*helmrelease.Release) v2.Snapshots {
+				return v2.Snapshots{
+					observeReleaseWithAction(releases[0], v2.ReleaseActionUninstall),
+				}
+			},
+			expectFailures: 1,
+			wantErrString:  "context deadline exceeded",
+		},
+		{
+			name: "uninstall failure ignores stale test success",
+			releases: func(namespace string) []*helmrelease.Release {
+				return []*helmrelease.Release{
+					testutil.BuildRelease(&helmrelease.MockReleaseOptions{
+						Name:      mockReleaseName,
+						Namespace: namespace,
+						Version:   1,
+						Status:    helmreleasecommon.StatusDeployed,
+						Chart:     testutil.BuildChart(testutil.ChartWithFailingHook()),
+					}, testutil.ReleaseWithFailingHook()),
+				}
+			},
+			spec: func(spec *v2.HelmReleaseSpec) {
+				spec.Uninstall = &v2.Uninstall{
+					KeepHistory: true,
+				}
+				spec.Test = &v2.Test{
+					Enable: true,
+				}
+			},
+			status: func(releases []*helmrelease.Release) v2.HelmReleaseStatus {
+				return v2.HelmReleaseStatus{
+					History: v2.Snapshots{
+						release.ObservedToSnapshot(release.ObserveRelease(releases[0])),
+					},
+					Conditions: []metav1.Condition{
+						{
+							Type:               v2.TestSuccessCondition,
+							Status:             metav1.ConditionTrue,
+							Reason:             v2.TestSucceededReason,
+							Message:            "test hook(s) succeeded",
+							ObservedGeneration: 0,
+						},
+						{
+							Type:               v2.RemediatedCondition,
+							Status:             metav1.ConditionTrue,
+							Reason:             v2.RollbackSucceededReason,
+							Message:            "Rollback finished",
+							ObservedGeneration: 0,
+						},
 					},
 				}
 			},
@@ -535,7 +593,7 @@ func TestUninstall_Reconcile(t *testing.T) {
 				cfg.Driver = tt.driver(cfg.Driver)
 			}
 
-			recorder := new(record.FakeRecorder)
+			recorder := new(events.FakeRecorder)
 			got := NewUninstall(cfg, recorder).Reconcile(context.TODO(), &Request{
 				Object: obj,
 			})
@@ -593,7 +651,7 @@ func TestUninstall_failure(t *testing.T) {
 	t.Run("records failure", func(t *testing.T) {
 		g := NewWithT(t)
 
-		recorder := testutil.NewFakeRecorder(10, false)
+		recorder := events.NewFakeRecorder(10, false)
 		r := &Uninstall{
 			eventRecorder: recorder,
 		}
@@ -614,6 +672,7 @@ func TestUninstall_failure(t *testing.T) {
 			{
 				Type:    corev1.EventTypeWarning,
 				Reason:  v2.UninstallFailedReason,
+				Action:  v2.ActionHelmUninstall.String(),
 				Message: expectMsg,
 				ObjectMeta: metav1.ObjectMeta{
 					Annotations: map[string]string{
@@ -629,7 +688,7 @@ func TestUninstall_failure(t *testing.T) {
 	t.Run("records failure with logs", func(t *testing.T) {
 		g := NewWithT(t)
 
-		recorder := testutil.NewFakeRecorder(10, false)
+		recorder := events.NewFakeRecorder(10, false)
 		r := &Uninstall{
 			eventRecorder: recorder,
 		}
@@ -656,7 +715,7 @@ func TestUninstall_success(t *testing.T) {
 		Version:   4,
 	})
 
-	recorder := testutil.NewFakeRecorder(10, false)
+	recorder := events.NewFakeRecorder(10, false)
 	r := &Uninstall{
 		eventRecorder: recorder,
 	}
@@ -683,6 +742,7 @@ func TestUninstall_success(t *testing.T) {
 		{
 			Type:    corev1.EventTypeNormal,
 			Reason:  v2.UninstallSucceededReason,
+			Action:  v2.ActionHelmUninstall.String(),
 			Message: expectMsg,
 			ObjectMeta: metav1.ObjectMeta{
 				Annotations: map[string]string{
